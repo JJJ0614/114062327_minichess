@@ -1,786 +1,595 @@
 #include <iostream>
-#include <sstream>
 #include <cstdint>
 #include <cstdlib>
 #include <algorithm>
+#include <numeric>
 
 #include "./state.hpp"
 #include "config.hpp"
 #include "../../policy/game_history.hpp"
 
-/*============================================================
- * Section 0: Global search-support tables
- *
- * Declared `extern` in state.hpp, defined once here.
- *============================================================*/
+/*------------------------------------------------------------
+ * Global TT / killer / history tables (extern in state.hpp)
+ *-----------------------------------------------------------*/
 std::array<TTEntry, TT_SIZE>    g_tt;
 std::array<uint64_t, TT_SIZE>   g_tt_keys;
 Move                            g_killers[MAX_PLY][2];
 int                             g_history[2][HIST_SQ][HIST_SQ] = {};
 
 
-/*============================================================
- * Section 1: Small shared helpers
- *
- * Logic that was previously duplicated inline (king lookup
- * shows up three separate times in the original file) is
- * factored out here so each call site just calls a function.
- *============================================================*/
+/*------------------------------------------------------------
+ * Flat-index utilities
+ * Every board scan uses a single sq = r*BOARD_W+c loop
+ * instead of nested r/c loops.
+ *-----------------------------------------------------------*/
 namespace {
 
-// Locate a player's king on the board. Returns {-1,-1} if absent.
-inline std::pair<int,int> find_king(const char board[BOARD_H][BOARD_W]){
-    for(int r = 0; r < BOARD_H; r++){
-        for(int c = 0; c < BOARD_W; c++){
-            if(board[r][c] == 6) return {r, c};
-        }
-    }
-    return {-1, -1};
+static constexpr int N_SQ = BOARD_H * BOARD_W;
+
+inline int sq_r(int sq) { return sq / BOARD_W; }
+inline int sq_c(int sq) { return sq % BOARD_W; }
+inline bool on_board(int r, int c) {
+    return (unsigned)r < (unsigned)BOARD_H &&
+           (unsigned)c < (unsigned)BOARD_W;
 }
 
-inline int pst_row_for_player(int owner, int r){
-    return owner == 0 ? r : BOARD_H - 1 - r;
+// Locate king; returns flat square index or -1.
+inline int king_sq(const char b[BOARD_H][BOARD_W]) {
+    for (int sq = 0; sq < N_SQ; ++sq)
+        if (b[sq_r(sq)][sq_c(sq)] == 6) return sq;
+    return -1;
 }
 
-inline int pst_col_for_player(int owner, int c){
-    return owner == 0 ? c : BOARD_W - 1 - c;
-}
+inline int pst_r(int owner, int r) { return owner == 0 ? r : BOARD_H - 1 - r; }
+inline int pst_c(int owner, int c) { return owner == 0 ? c : BOARD_W  - 1 - c; }
 
 } // namespace
 
 
-/*============================================================
- * Section 2: Static evaluation data (material, PST, tropism)
- *============================================================*/
-namespace eval_tables {
+/*------------------------------------------------------------
+ * Evaluation tables
+ *-----------------------------------------------------------*/
+namespace tables {
 
-// Material values — large enough that PST bonuses are secondary.
-// Index: 0=empty, 1=Pawn, 2=Rook, 3=Knight, 4=Bishop, 5=Queen, 6=King
-const int kp_material[7]     = {0, 100, 500, 320, 330, 900, 20000};
-const int simple_material[7] = {0,   1,   5,   3,   3,   9,   100};
+const int mat_kp[7]     = {0, 100, 500, 320, 330, 900, 20000};
+const int mat_simple[7] = {0,   1,   5,   3,   3,   9,   100};
 
-// Piece-Square Tables (white perspective; mirrored for black).
-// Values are intentionally small relative to material so they
-// guide positioning without overriding material decisions.
-const int pst[6][BOARD_H][BOARD_W] = {
-    // Pawn: reward advancement and center control
-    {{ 0,  0,  0,  0,  0}, {50, 50, 50, 50, 50}, {10, 15, 20, 15, 10},
-     { 5,  8, 12,  8,  5}, { 0,  3,  5,  3,  0}, { 0,  0,  0,  0,  0}},
-    // Rook: open files and 7th rank
-    {{ 5,  5,  5,  5,  5}, {10, 10, 10, 10, 10}, { 0,  0,  3,  0,  0},
-     { 0,  0,  3,  0,  0}, {-3,  0,  3,  0, -3}, { 0,  0,  0,  0,  0}},
-    // Knight: centralization
-    {{-20,-10,  0,-10,-20}, {-10,  5, 10,  5,-10}, {  0, 10, 15, 10,  0},
-     {  0, 10, 15, 10,  0}, {-10,  5, 10,  5,-10}, {-20,-10,  0,-10,-20}},
-    // Bishop: long diagonals
-    {{-10,  0,  0,  0,-10}, {  0, 10, 12, 10,  0}, {  0, 12, 12, 12,  0},
-     {  0, 12, 12, 12,  0}, {  0, 10, 12, 10,  0}, {-10,  0,  0,  0,-10}},
-    // Queen: centralize
-    {{-10, -5,  0, -5,-10}, { -5,  5, 10,  5, -5}, {  0, 10, 15, 10,  0},
-     {  0, 10, 15, 10,  0}, { -5,  5, 10,  5, -5}, {-10, -5,  0, -5,-10}},
-    // King middlegame: stay back and safe
-    {{-30,-30,-40,-30,-30}, {-20,-20,-30,-20,-20}, {-10,-10,-20,-10,-10},
-     { -5, -5,-10, -5, -5}, { 10, 15,  0, 15, 10}, { 20, 25, 10, 25, 20}},
-};
+// How strongly each piece benefits from being near the board center.
+// Replaces lookup PSTs with a single formula: centrality * weight.
+const int center_wt[7]  = {0, 0, 2, 7, 5, 4, 0};
 
-// King-safety PST — middlegame only (mirrors pst[5] above).
-const int king_safety_pst[BOARD_H][BOARD_W] = {
-    {-30,-30,-40,-30,-30},
-    {-20,-20,-30,-20,-20},
-    {-10,-10,-20,-10,-10},
-    { -5, -5,-10, -5, -5},
-    { 10, 15,  0, 15, 10},
-    { 20, 25, 10, 25, 20},
-};
+// Zone-based king-attack weights.
+// zone1 = Chebyshev distance 1 from enemy king, zone2 = distance 2.
+const int zone1_wt[7]   = {0, 0, 8, 8, 6, 12, 0};
+const int zone2_wt[7]   = {0, 0, 4, 4, 3,  6, 0};
 
-// King endgame PST: centralise instead of hiding in the corner.
-const int king_endgame_pst[BOARD_H][BOARD_W] = {
-    {-10, -5,  0, -5,-10},
-    { -5, 10, 15, 10, -5},
-    {  0, 15, 20, 15,  0},
-    {  0, 15, 20, 15,  0},
-    { -5, 10, 15, 10, -5},
-    {-10, -5,  0, -5,-10},
-};
-
-// King tropism: reward attacking pieces close to the enemy king.
-const int tropism_w[7] = {0, 0, 4, 4, 3, 6, 0};
-
-inline int king_tropism(int piece_type, int pr, int pc, int ekr, int ekc){
-    int dist = std::max(std::abs(pr - ekr), std::abs(pc - ekc));
-    if(dist <= 2){
-        return tropism_w[piece_type] * (3 - dist);
-    }
-    return 0;
-}
-
-} // namespace eval_tables
+} // namespace tables
 
 
-/*============================================================
- * Section 3: Endgame detection
- *
- * We are in the endgame when the total heavy (rook/queen)
- * material on the board drops to one piece or fewer.
- *============================================================*/
+/*------------------------------------------------------------
+ * Endgame detection
+ *-----------------------------------------------------------*/
 bool State::is_endgame() const {
     int heavy = 0;
-    for(int p = 0; p < 2; p++){
-        for(int r = 0; r < BOARD_H; r++){
-            for(int c = 0; c < BOARD_W; c++){
-                int piece = board.board[p][r][c];
-                if(piece == 2 || piece == 5) heavy++; // rook or queen
-            }
+    for (int p = 0; p < 2 && heavy <= 1; ++p) {
+        const auto& pb = this->board.board[p];
+        for (int sq = 0; sq < N_SQ; ++sq) {
+            int pt = pb[sq_r(sq)][sq_c(sq)];
+            if (pt == 2 || pt == 5) ++heavy;
         }
     }
     return heavy <= 1;
 }
 
 
-/*============================================================
- * Section 4: Helpers used only by evaluate()
- *============================================================*/
+/*------------------------------------------------------------
+ * Per-side scoring helpers
+ *-----------------------------------------------------------*/
 namespace {
 
-// True if the pawn at (r,c) owned by `owner` has no enemy pawn
-// blocking its file or adjacent files between it and promotion.
-bool is_passed_pawn(
-    const char enemy_board[BOARD_H][BOARD_W],
-    int owner, int r, int c
-){
-    int dir = (owner == 0) ? -1 : 1; // player 0 marches toward row 0
-    for(int ahead = r + dir; ahead >= 0 && ahead < BOARD_H; ahead += dir){
-        for(int dc = -1; dc <= 1; dc++){
+bool pawn_is_passed(const char foe[BOARD_H][BOARD_W], int side, int r, int c) {
+    const int step = (side == 0) ? -1 : 1;
+    for (int row = r + step; row >= 0 && row < BOARD_H; row += step)
+        for (int dc = -1; dc <= 1; ++dc) {
             int fc = c + dc;
-            if(fc >= 0 && fc < BOARD_W && enemy_board[ahead][fc] == 1){
+            if ((unsigned)fc < (unsigned)BOARD_W && foe[row][fc] == 1)
                 return false;
-            }
         }
-    }
     return true;
 }
 
-int passed_pawn_bonus(int owner, int r){
-    int rows_left = (owner == 0) ? r : (BOARD_H - 1 - r);
-    return 20 + (BOARD_H - rows_left) * 15;
+// Positional score for a single piece, replacing PST lookup.
+// Uses centralization (how close to the board center) and advancement.
+inline int piece_pos_score(int pt, int pr, int pc, bool endgame) {
+    using namespace tables;
+    // row/col centrality: 0 at edge, 2 at center (for 6x5 board)
+    int rc = std::min(pr, BOARD_H - 1 - pr);
+    int cc = std::min(pc, BOARD_W - 1 - pc);
+
+    if (pt == 1) {
+        // Rank-indexed bonus: big spike at pre-promotion rank (pr=1), mild elsewhere
+        static const int pawn_rank[BOARD_H] = {0, 44, 14, 7, 3, 0};
+        return pawn_rank[pr] + cc * 5;
+    }
+    if (pt == 6) {
+        // King: safety-first in midgame, centralize in endgame
+        if (endgame)
+            return (rc + cc) * 8;
+        // Rank safety table: back rank safest, front rank most dangerous
+        static const int king_rank[BOARD_H] = {-35, -20, -10,  2, 15, 25};
+        int edge = std::max(0, 2 - cc);
+        return king_rank[pr] + edge * 4;
+    }
+    // All other pieces: centralization bonus
+    return center_wt[pt] * (rc + cc);
 }
 
-// Score one side's pieces (material + PST + tropism + passed pawns)
-// from the perspective of `owner`, with `enemy_kr/kc` as the
-// opposing king's square (or -1 if unknown).
-int score_side(
-    const char owning_board[BOARD_H][BOARD_W],
-    const char enemy_board[BOARD_H][BOARD_W],
-    int owner, bool endgame, int enemy_kr, int enemy_kc
-){
-    using namespace eval_tables;
-    int score = 0;
-    for(int r = 0; r < BOARD_H; r++){
-        for(int c = 0; c < BOARD_W; c++){
-            int piece = owning_board[r][c];
-            if(!piece) continue;
+int tally_side(
+    const char own[BOARD_H][BOARD_W],
+    const char foe[BOARD_H][BOARD_W],
+    int side, bool endgame,
+    int foe_kr, int foe_kc
+) {
+    using namespace tables;
+    int total = 0;
+    for (int sq = 0; sq < N_SQ; ++sq) {
+        int r = sq_r(sq), c = sq_c(sq);
+        int pt = own[r][c];
+        if (!pt) continue;
 
-            score += kp_material[piece];
-            int pr = pst_row_for_player(owner, r);
-            int pc = pst_col_for_player(owner, c);
+        total += mat_kp[pt];
 
-            if(piece == 6){
-                score += endgame ? king_endgame_pst[pr][pc] : king_safety_pst[pr][pc];
-            } else {
-                score += pst[piece - 1][pr][pc];
-            }
+        int pr = pst_r(side, r), pc = pst_c(side, c);
+        total += piece_pos_score(pt, pr, pc, endgame);
 
-            if(enemy_kr >= 0){
-                score += king_tropism(piece, r, c, enemy_kr, enemy_kc);
-            }
+        // Zone-based king attack: bonus for pieces within 2 squares of enemy king
+        if (foe_kr >= 0 && pt != 6) {
+            int cheby = std::max(std::abs(r - foe_kr), std::abs(c - foe_kc));
+            if      (cheby <= 1) total += zone1_wt[pt];
+            else if (cheby <= 2) total += zone2_wt[pt];
+        }
 
-            if(piece == 1 && is_passed_pawn(enemy_board, owner, r, c)){
-                score += passed_pawn_bonus(owner, r);
-            }
+        // Passed pawn: quadratic growth (rewards far-advanced pawns more)
+        if (pt == 1 && pawn_is_passed(foe, side, r, c)) {
+            int adv = BOARD_H - 1 - pr;
+            total += 10 + adv * adv * 4;
         }
     }
-    return score;
+    return total;
 }
 
-// Material-only fallback used when use_kp_eval == false.
-int score_side_simple(const char owning_board[BOARD_H][BOARD_W]){
-    using namespace eval_tables;
-    int score = 0;
-    for(int r = 0; r < BOARD_H; r++){
-        for(int c = 0; c < BOARD_W; c++){
-            int piece = owning_board[r][c];
-            if(piece) score += simple_material[piece];
+int tally_simple(const char own[BOARD_H][BOARD_W]) {
+    int total = 0;
+    for (int sq = 0; sq < N_SQ; ++sq)
+        total += tables::mat_simple[(unsigned char)own[sq_r(sq)][sq_c(sq)]];
+    return total;
+}
+
+// Two rooks on the board coordinate better than one; rook+queen also synergizes.
+int bonus_rook_pair(const Board& bd, int persp) {
+    int val = 0;
+    for (int pl = 0; pl < 2; ++pl) {
+        int sign = (pl == persp) ? 1 : -1;
+        int rooks = 0, queens = 0;
+        const auto& pb = bd.board[pl];
+        for (int sq = 0; sq < N_SQ; ++sq) {
+            int pt = pb[sq_r(sq)][sq_c(sq)];
+            if (pt == 2) ++rooks;
+            if (pt == 5) ++queens;
         }
+        if (rooks >= 2)               val += sign * 35;
+        else if (rooks >= 1 && queens) val += sign * 15;
     }
-    return score;
+    return val;
 }
 
-// Rook on the 7th rank (from the rook owner's perspective) is
-// dangerous — can trap the king and win material.
-int rook_on_seventh_bonus(const Board& board, int perspective_player){
-    int bonus = 0;
-    for(int pl = 0; pl < 2; pl++){
-        auto& pb = board.board[pl];
-        int sign = (pl == perspective_player) ? 1 : -1;
-        int seventh_rank = (pl == 0) ? 1 : BOARD_H - 2;
-        for(int c = 0; c < BOARD_W; c++){
-            if(pb[seventh_rank][c] == 2){
-                bonus += sign * 40;
-            }
-        }
+// Two bishops cover both diagonal colors.
+int bonus_bishop_pair(const Board& bd, int persp) {
+    int val = 0;
+    for (int pl = 0; pl < 2; ++pl) {
+        int sign = (pl == persp) ? 1 : -1;
+        int cnt  = 0;
+        const auto& pb = bd.board[pl];
+        for (int sq = 0; sq < N_SQ; ++sq)
+            cnt += (pb[sq_r(sq)][sq_c(sq)] == 4) ? 1 : 0;
+        if (cnt >= 2) val += sign * 30;
     }
-    return bonus;
+    return val;
 }
 
-// Two bishops cover both diagonal colors — significant advantage.
-int bishop_pair_bonus(const Board& board, int perspective_player){
-    int bonus = 0;
-    for(int pl = 0; pl < 2; pl++){
-        auto& pb = board.board[pl];
-        int sign = (pl == perspective_player) ? 1 : -1;
-        int bishops = 0;
-        for(int r = 0; r < BOARD_H; r++)
-            for(int c = 0; c < BOARD_W; c++)
-                if(pb[r][c] == 4) bishops++;
-        if(bishops >= 2) bonus += sign * 30;
-    }
-    return bonus;
-}
-
-// Rook on open file (no pawns) gets +20; semi-open (no own pawn) gets +10.
-int rook_open_file_bonus(const Board& board, int perspective_player){
-    int bonus = 0;
-    for(int pl = 0; pl < 2; pl++){
-        auto& pb  = board.board[pl];
-        auto& ob  = board.board[1 - pl];
-        int sign  = (pl == perspective_player) ? 1 : -1;
-        for(int r = 0; r < BOARD_H; r++){
-            for(int c = 0; c < BOARD_W; c++){
-                if(pb[r][c] != 2) continue;
-                bool own_pawn = false, opp_pawn = false;
-                for(int rr = 0; rr < BOARD_H; rr++){
-                    if(pb[rr][c] == 1) own_pawn = true;
-                    if(ob[rr][c] == 1) opp_pawn = true;
+// Bishop activity: count reachable empty diagonal squares within 2 steps.
+int bonus_bishop_activity(const Board& bd, int persp) {
+    static const int bdr[4] = { 1,  1, -1, -1};
+    static const int bdc[4] = { 1, -1,  1, -1};
+    int val = 0;
+    for (int pl = 0; pl < 2; ++pl) {
+        const auto& pb = bd.board[pl];
+        const auto& ob = bd.board[1 - pl];
+        int sign = (pl == persp) ? 1 : -1;
+        for (int sq = 0; sq < N_SQ; ++sq) {
+            if (pb[sq_r(sq)][sq_c(sq)] != 4) continue;
+            int r = sq_r(sq), c = sq_c(sq);
+            for (int d = 0; d < 4; ++d) {
+                for (int step = 1; step <= 2; ++step) {
+                    int nr = r + bdr[d] * step, nc = c + bdc[d] * step;
+                    if (!on_board(nr, nc) || pb[nr][nc]) break;
+                    val += sign * 4;
+                    if (ob[nr][nc]) break;
                 }
-                if(!own_pawn && !opp_pawn) bonus += sign * 20;
-                else if(!own_pawn)          bonus += sign * 10;
             }
         }
     }
-    return bonus;
+    return val;
 }
 
-// Knight outpost: knight in opponent's half with no enemy pawn able to
-// attack it. Worth +15; +25 if also defended by a friendly pawn.
-// Outpost knights are very stable and exert long-term pressure.
-int knight_outpost_bonus(const Board& board, int perspective_player){
-    int bonus = 0;
-    for(int pl = 0; pl < 2; pl++){
-        auto& pb   = board.board[pl];
-        auto& ob   = board.board[1 - pl];
-        int sign   = (pl == perspective_player) ? 1 : -1;
-        // Opponent pawn at (r + threat_dr, c±1) can push the knight away.
-        // Own pawn    at (r + defend_dr, c±1) defends the outpost square.
-        int threat_dr = (pl == 0) ? -1 : 1;   // row of threatening opp pawn relative to knight
-        int defend_dr = (pl == 0) ?  1 : -1;  // row of defending own pawn relative to knight
-
-        for(int r = 0; r < BOARD_H; r++){
-            for(int c = 0; c < BOARD_W; c++){
-                if(pb[r][c] != 3) continue;
-
-                // Must be in opponent's half of the board
-                bool in_opp_half = (pl == 0) ? (r < BOARD_H / 2) : (r >= BOARD_H / 2);
-                if(!in_opp_half) continue;
-
-                // No enemy pawn on adjacent file one row in threat direction
-                int tr = r + threat_dr;
-                bool safe = true;
-                if(tr >= 0 && tr < BOARD_H){
-                    for(int dc : {-1, 1}){
-                        int tc = c + dc;
-                        if(tc >= 0 && tc < BOARD_W && ob[tr][tc] == 1){
-                            safe = false; break;
-                        }
-                    }
+// Pawn chain: reward pawns protected diagonally by a friendly pawn.
+// Isolated pawns (no neighbor files at all) are penalized.
+int bonus_pawn_chain(const Board& bd, int persp) {
+    int val = 0;
+    for (int pl = 0; pl < 2; ++pl) {
+        const auto& pb = bd.board[pl];
+        int sign   = (pl == persp) ? 1 : -1;
+        int def_dr = (pl == 0) ? 1 : -1;   // friendly pawn behind defends from this direction
+        for (int r = 0; r < BOARD_H; ++r) {
+            for (int c = 0; c < BOARD_W; ++c) {
+                if (pb[r][c] != 1) continue;
+                int br = r + def_dr;
+                if (br >= 0 && br < BOARD_H) {
+                    if ((c > 0         && pb[br][c-1] == 1) ||
+                        (c < BOARD_W-1 && pb[br][c+1] == 1))
+                        val += sign * 12;
                 }
-                if(!safe) continue;
-
-                // Base bonus; upgrade if defended by own pawn
-                int sq_bonus = 15;
-                int dr = r + defend_dr;
-                if(dr >= 0 && dr < BOARD_H){
-                    for(int dc : {-1, 1}){
-                        int dc2 = c + dc;
-                        if(dc2 >= 0 && dc2 < BOARD_W && pb[dr][dc2] == 1){
-                            sq_bonus = 25; break;
-                        }
-                    }
-                }
-                bonus += sign * sq_bonus;
+                bool has_nbr = false;
+                for (int rr = 0; rr < BOARD_H && !has_nbr; ++rr)
+                    has_nbr = (c > 0         && pb[rr][c-1] == 1) ||
+                              (c < BOARD_W-1 && pb[rr][c+1] == 1);
+                if (!has_nbr) val += sign * -20;
             }
         }
     }
-    return bonus;
+    return val;
 }
 
-// Doubled pawns (~20cp each beyond the first) and isolated pawns
-// (~15cp, no friendly pawn on an adjacent file) are penalized.
-int pawn_structure_bonus(const Board& board, int perspective_player){
-    int bonus = 0;
-    for(int pl = 0; pl < 2; pl++){
-        auto& pb = board.board[pl];
-        int sign = (pl == perspective_player) ? 1 : -1;
-        int pawn_cols[BOARD_W] = {};
-        for(int r = 0; r < BOARD_H; r++)
-            for(int c = 0; c < BOARD_W; c++)
-                if(pb[r][c] == 1) pawn_cols[c]++;
-
-        for(int c = 0; c < BOARD_W; c++){
-            if(pawn_cols[c] == 0) continue;
-            if(pawn_cols[c] >= 2){
-                bonus += sign * -20 * (pawn_cols[c] - 1);
+// Minor piece activity: bonus for knights/bishops in opponent's half,
+// penalty if they can be attacked by an enemy pawn.
+int bonus_minor_activity(const Board& bd, int persp) {
+    int val = 0;
+    for (int pl = 0; pl < 2; ++pl) {
+        const auto& pb = bd.board[pl];
+        const auto& ob = bd.board[1 - pl];
+        int sign   = (pl == persp) ? 1 : -1;
+        int atk_dr = (pl == 0) ? -1 : 1;   // enemy pawns threaten from this row offset
+        for (int r = 0; r < BOARD_H; ++r) {
+            for (int c = 0; c < BOARD_W; ++c) {
+                int pt = pb[r][c];
+                if (pt != 3 && pt != 4) continue;
+                bool in_opp = (pl == 0) ? (r < BOARD_H / 2) : (r >= BOARD_H / 2);
+                if (in_opp) val += sign * 10;
+                int ar = r + atk_dr;
+                if (ar >= 0 && ar < BOARD_H)
+                    if ((c > 0         && ob[ar][c-1] == 1) ||
+                        (c < BOARD_W-1 && ob[ar][c+1] == 1))
+                        val += sign * -8;
             }
-            bool has_neighbor = (c > 0 && pawn_cols[c-1] > 0)
-                             || (c < BOARD_W-1 && pawn_cols[c+1] > 0);
-            if(!has_neighbor) bonus += sign * -15;
         }
     }
-    return bonus;
+    return val;
 }
 
 } // namespace
 
 
-/*============================================================
- * Section 5: evaluate() — runtime-selectable eval strategy
- *============================================================*/
-int State::evaluate(
-    bool use_kp_eval,
-    bool use_mobility,
-    const GameHistory* history
-){
+/*------------------------------------------------------------
+ * evaluate()
+ *-----------------------------------------------------------*/
+int State::evaluate(bool use_kp_eval, bool use_mobility, const GameHistory* history) {
     (void)history;
 
-    if(this->game_state == WIN){
-        return P_MAX;
-    }
+    if (this->game_state == WIN) return P_MAX;
 
-    auto& self_board = this->board.board[this->player];
-    auto& oppn_board = this->board.board[1 - this->player];
+    const auto& sb = this->board.board[this->player];
+    const auto& ob = this->board.board[1 - this->player];
+    bool eg = is_endgame();
 
-    bool endgame = is_endgame();
-    int self_score, oppn_score;
-
-    if(use_kp_eval){
-        auto [self_kr, self_kc] = find_king(self_board);
-        auto [oppn_kr, oppn_kc] = find_king(oppn_board);
-
-        self_score = score_side(self_board, oppn_board, this->player,     endgame, oppn_kr, oppn_kc);
-        oppn_score = score_side(oppn_board, self_board, 1 - this->player, endgame, self_kr, self_kc);
+    int s_score, o_score;
+    if (use_kp_eval) {
+        int ks = king_sq(sb), ko = king_sq(ob);
+        int skr = (ks >= 0) ? sq_r(ks) : -1, skc = (ks >= 0) ? sq_c(ks) : -1;
+        int okr = (ko >= 0) ? sq_r(ko) : -1, okc = (ko >= 0) ? sq_c(ko) : -1;
+        s_score = tally_side(sb, ob, this->player,       eg, okr, okc);
+        o_score = tally_side(ob, sb, 1 - this->player,   eg, skr, skc);
     } else {
-        self_score = score_side_simple(self_board);
-        oppn_score = score_side_simple(oppn_board);
+        s_score = tally_simple(sb);
+        o_score = tally_simple(ob);
     }
 
     int bonus = 0;
-
-    // Mobility: skip in quiescence (caller passes use_mobility=false)
-    // to avoid O(n) state allocation in every leaf node.
-    if(use_mobility){
-        int self_mobility = (int)this->legal_actions.size();
-        State* oppn_state = new State(this->board, 1 - this->player);
-        oppn_state->get_legal_actions();
-        int oppn_mobility = (int)oppn_state->legal_actions.size();
-        delete oppn_state;
-        bonus += 3 * (self_mobility - oppn_mobility);
+    if (use_mobility) {
+        int s_mob = (int)this->legal_actions.size();
+        State* tmp = new State(this->board, 1 - this->player);
+        tmp->get_legal_actions();
+        int o_mob = (int)tmp->legal_actions.size();
+        delete tmp;
+        bonus += 3 * (s_mob - o_mob);
     }
 
-    if(use_kp_eval){
-        bonus += rook_on_seventh_bonus(this->board, this->player);
-        bonus += pawn_structure_bonus(this->board, this->player);
-        bonus += bishop_pair_bonus(this->board, this->player);
-        bonus += rook_open_file_bonus(this->board, this->player);
-        bonus += knight_outpost_bonus(this->board, this->player);
+    if (use_kp_eval) {
+        bonus += bonus_rook_pair(this->board, this->player);
+        bonus += bonus_bishop_pair(this->board, this->player);
+        bonus += bonus_bishop_activity(this->board, this->player);
+        bonus += bonus_pawn_chain(this->board, this->player);
+        bonus += bonus_minor_activity(this->board, this->player);
     }
 
-    return self_score - oppn_score + bonus;
+    return s_score - o_score + bonus;
 }
 
 
-/*============================================================
- * Section 6: Zobrist hashing for the transposition table
- *============================================================*/
+/*------------------------------------------------------------
+ * Zobrist hashing  (splitmix64-based initialiser)
+ *-----------------------------------------------------------*/
 namespace {
 
-uint64_t zobrist_piece[2][7][BOARD_H][BOARD_W];
-uint64_t zobrist_side;
-bool zobrist_ready = false;
+uint64_t zob_piece[2][7][BOARD_H][BOARD_W];
+uint64_t zob_side;
+bool     zob_ready = false;
 
-void init_zobrist(){
-    uint64_t s = 0x7A35C9D1E4F02B68ULL;
-    auto rand64 = [&s]() -> uint64_t {
-        s ^= s << 13; s ^= s >> 7; s ^= s << 17; return s;
-    };
-    for(int p = 0; p < 2; p++)
-        for(int t = 0; t < 7; t++)
-            for(int r = 0; r < BOARD_H; r++)
-                for(int c = 0; c < BOARD_W; c++)
-                    zobrist_piece[p][t][r][c] = rand64();
-    zobrist_side = rand64();
-    zobrist_ready = true;
+uint64_t splitmix(uint64_t& s) {
+    s += 0x9e3779b97f4a7c15ULL;
+    uint64_t z = s;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+
+void init_zob() {
+    uint64_t seed = 0x3A6EF12B8C905D47ULL;
+    for (int p = 0; p < 2; ++p)
+        for (int t = 0; t < 7; ++t)
+            for (int r = 0; r < BOARD_H; ++r)
+                for (int c = 0; c < BOARD_W; ++c)
+                    zob_piece[p][t][r][c] = splitmix(seed);
+    zob_side  = splitmix(seed);
+    zob_ready = true;
 }
 
 } // namespace
 
-uint64_t State::compute_hash_full() const{
-    if(!zobrist_ready){
-        init_zobrist();
-    }
-    uint64_t h = 0;
-    for(int p = 0; p < 2; p++){
-        for(int r = 0; r < BOARD_H; r++){
-            for(int c = 0; c < BOARD_W; c++){
-                int piece = this->board.board[p][r][c];
-                if(piece){
-                    h ^= zobrist_piece[p][piece][r][c];
-                }
-            }
+uint64_t State::compute_hash_full() const {
+    if (!zob_ready) init_zob();
+    uint64_t h = this->player ? zob_side : 0ULL;
+    for (int p = 0; p < 2; ++p)
+        for (int sq = 0; sq < N_SQ; ++sq) {
+            int pt = this->board.board[p][sq_r(sq)][sq_c(sq)];
+            if (pt) h ^= zob_piece[p][pt][sq_r(sq)][sq_c(sq)];
         }
-    }
-    if(this->player){
-        h ^= zobrist_side;
-    }
     return h;
 }
 
 
-/*============================================================
- * Section 7: next_state() — apply a move, return a new State
- *============================================================*/
-State* State::next_state(const Move& move){
-    if(!zobrist_ready){ init_zobrist(); }
+/*------------------------------------------------------------
+ * next_state() — apply move, return new State
+ *-----------------------------------------------------------*/
+State* State::next_state(const Move& mv) {
+    if (!zob_ready) init_zob();
 
-    Board next = this->board;
-    Point from = move.first, to = move.second;
-    int p = this->player;
-    int opp = 1 - p;
+    int p = this->player, q = 1 - p;
+    Board nb  = this->board;
+    int fr = mv.first.first,  fc = mv.first.second;
+    int tr = mv.second.first, tc = mv.second.second;
 
-    int8_t orig_piece = next.board[p][from.first][from.second];
-    int8_t moved = orig_piece;
+    int8_t orig = nb.board[p][fr][fc];
+    int8_t dest = (orig == 1 && (tr == 0 || tr == BOARD_H - 1)) ? 5 : orig;
 
-    // Pawn promotion: always promotes to Queen.
-    if(moved == 1 && (to.first == BOARD_H - 1 || to.first == 0)){
-        moved = 5;
+    uint64_t h = this->hash() ^ zob_side;
+    h ^= zob_piece[p][orig][fr][fc];
+
+    int8_t cap = nb.board[q][tr][tc];
+    if (cap) {
+        h ^= zob_piece[q][cap][tr][tc];
+        nb.board[q][tr][tc] = 0;
     }
 
-    /* Incremental Zobrist hash update */
-    uint64_t h = this->hash();
-    h ^= zobrist_side; // toggle side to move
+    h ^= zob_piece[p][dest][tr][tc];
+    nb.board[p][fr][fc] = 0;
+    nb.board[p][tr][tc] = dest;
 
-    h ^= zobrist_piece[p][orig_piece][from.first][from.second]; // XOR out source
-
-    int8_t captured = next.board[opp][to.first][to.second];
-    if(captured){
-        h ^= zobrist_piece[opp][captured][to.first][to.second]; // XOR out capture
-        next.board[opp][to.first][to.second] = 0;
-    }
-
-    h ^= zobrist_piece[p][moved][to.first][to.second]; // XOR in destination
-
-    next.board[p][from.first][from.second] = 0;
-    next.board[p][to.first][to.second] = moved;
-
-    State* ns = new State(next, opp);
-    ns->zobrist_hash = h;
+    State* ns       = new State(nb, q);
+    ns->zobrist_hash  = h;
     ns->zobrist_valid = true;
     return ns;
 }
 
 
-/*============================================================
- * Section 8: Move ordering
- *
- * Scores and sorts legal_actions so the most promising moves
- * are searched first, maximising alpha-beta cutoffs.
- *
- * Priority (highest first):
- *  1. TT best move (from a previous search of this position).
- *  2. Captures, scored by MVV-LVA (Most Valuable Victim -
- *     Least Valuable Attacker).
- *  3. Killer moves (non-captures that caused beta cutoffs).
- *  4. History-heuristic quiet moves.
- *  5. All other quiet moves (score = 0).
- *============================================================*/
-namespace {
-
-// MVV-LVA lookup: victim piece type (1-6) on outer, attacker (1-6) on inner.
-// Higher = search first.
-const int mvv_lva[7][7] = {
-//        _   P   R   N   B   Q   K  (attacker)
-/* _ */  {0,  0,  0,  0,  0,  0,  0},
-/* P */  {0, 15, 14, 13, 12, 11, 10},  // capturing a pawn
-/* R */  {0, 25, 24, 23, 22, 21, 20},  // capturing a rook
-/* N */  {0, 35, 34, 33, 32, 31, 30},  // capturing a knight
-/* B */  {0, 45, 44, 43, 42, 41, 40},  // capturing a bishop
-/* Q */  {0, 55, 54, 53, 52, 51, 50},  // capturing a queen
-/* K */  {0, 65, 64, 63, 62, 61, 60},  // capturing a king
-};
-
-} // namespace
-
-int State::move_score_fast(const Move& m, int opp_kr, int opp_kc) const {
-    const auto& oppn_board = this->board.board[1 - this->player];
-    const auto& self_board = this->board.board[this->player];
-
-    int from_r = (int)m.first.first;
-    int from_c = (int)m.first.second;
-    int to_r   = (int)m.second.first;
-    int to_c   = (int)m.second.second;
-    int attacker = self_board[from_r][from_c];
-    int victim   = oppn_board[to_r][to_c];
-    if(attacker <= 0) return 0;
-
-    int score = 0;
-    if(victim > 0){
-        score += 10000 + mvv_lva[victim][attacker];
-    }
-
-    if(attacker == 1){
-        int promotion_row = (this->player == 0) ? 0 : BOARD_H - 1;
-        int rows_left = (this->player == 0) ? to_r : (BOARD_H - 1 - to_r);
-        score += (BOARD_H - rows_left) * 12;
-        if(to_r == promotion_row){
-            score += 9500;
-        }
-    }
-
-    if(opp_kr >= 0 && attacker != 6){
-        int before = std::max(std::abs(from_r - opp_kr), std::abs(from_c - opp_kc));
-        int after  = std::max(std::abs(to_r   - opp_kr), std::abs(to_c   - opp_kc));
-        if(after < before){
-            score += (before - after) * 25;
-        }
-    }
-
-    return score;
-}
-
-int State::move_score(const Move& m) const {
-    auto [opp_kr, opp_kc] = find_king(this->board.board[1 - this->player]);
-    return move_score_fast(m, opp_kr, opp_kc);
-}
-
-void State::order_moves(int ply) {
-    // Probe TT for a best move hint from previous iteration.
-    Move tt_move = Move({-1,-1},{-1,-1});
-    TTEntry* tte = tt_probe(this->hash());
-    if(tte) tt_move = tte->best_move;
-
-    // Cache opponent king position once — move_score searches the whole
-    // board for every move otherwise (O(30) x num_moves overhead).
-    auto [opp_kr, opp_kc] = find_king(this->board.board[1 - this->player]);
-
-    std::vector<std::pair<int,int>> scored;
-    scored.reserve(legal_actions.size());
-
-    for(int i = 0; i < (int)legal_actions.size(); i++){
-        const Move& m = legal_actions[i];
-        int score = 0;
-
-        if(m == tt_move){
-            // TT move: always search first regardless of capture/quiet.
-            score = 100000;
-        } else {
-            score = move_score_fast(m, opp_kr, opp_kc);
-            if(ply < MAX_PLY && killer_match(ply, m) && score < 8000){
-                score = 8000;
-            }
-            // History heuristic: boost quiet moves that caused prior cutoffs.
-            if(score < 8000){
-                int tr = (int)m.second.first, tc = (int)m.second.second;
-                if(this->board.board[1 - this->player][tr][tc] == 0){
-                    int fr = (int)m.first.first, fc = (int)m.first.second;
-                    score += g_history[this->player][fr * BOARD_W + fc][tr * BOARD_W + tc];
-                }
-            }
-        }
-
-        scored.push_back({score, i});
-    }
-
-    std::stable_sort(scored.begin(), scored.end(),
-        [](const std::pair<int,int>& a, const std::pair<int,int>& b){
-            return a.first > b.first;
-        });
-
-    std::vector<Move> ordered;
-    ordered.reserve(legal_actions.size());
-    for(auto& [s, idx] : scored){
-        ordered.push_back(legal_actions[idx]);
-    }
-    legal_actions = std::move(ordered);
-}
-
-
-/*============================================================
- * Section 9: Move generation
- *
- * Two implementations of identical legal-move logic:
- *   - naive: nested loops over the array board (simple, branchy)
- *   - bitboard: 30-square bitmask with bit-scan (faster)
- * State::get_legal_actions() dispatches between them at compile
- * time via USE_BITBOARD.
- *============================================================*/
-namespace {
-
-const int move_table_rook_bishop[8][7][2] = {
-  {{0, 1}, {0, 2}, {0, 3}, {0, 4}, {0, 5}, {0, 6}, {0, 7}},
-  {{0, -1}, {0, -2}, {0, -3}, {0, -4}, {0, -5}, {0, -6}, {0, -7}},
-  {{1, 0}, {2, 0}, {3, 0}, {4, 0}, {5, 0}, {6, 0}, {7, 0}},
-  {{-1, 0}, {-2, 0}, {-3, 0}, {-4, 0}, {-5, 0}, {-6, 0}, {-7, 0}},
-  {{1, 1}, {2, 2}, {3, 3}, {4, 4}, {5, 5}, {6, 6}, {7, 7}},
-  {{1, -1}, {2, -2}, {3, -3}, {4, -4}, {5, -5}, {6, -6}, {7, -7}},
-  {{-1, 1}, {-2, 2}, {-3, 3}, {-4, 4}, {-5, 5}, {-6, 6}, {-7, 7}},
-  {{-1, -1}, {-2, -2}, {-3, -3}, {-4, -4}, {-5, -5}, {-6, -6}, {-7, -7}},
-};
-
-const int move_table_knight[8][2] = {
-  {2, 1}, {2, -1}, {-2, 1}, {-2, -1},
-  {1, 2}, {1, -2}, {-1, 2}, {-1, -2},
-};
-
-const int move_table_king[8][2] = {
-  {1, 0}, {0, 1}, {-1, 0}, {0, -1},
-  {1, 1}, {1, -1}, {-1, 1}, {-1, -1},
-};
-
-} // namespace
-
 /*------------------------------------------------------------
- * Naive move generation (array-based)
+ * Move scoring & ordering
  *
- * Each piece type's movement pattern is generated by one small
- * helper below. Every helper appends moves to `out` in the same
- * order the original branch-heavy version did, and returns
- * `true` the moment it appends a move that captures the enemy
- * king (so the caller can stop scanning immediately) — this
- * preserves the original's "abort the whole scan as soon as the
- * king falls" short-circuit exactly.
+ * Priority groups (highest first):
+ *   0. TT best move
+ *   1. Promotions + captures  — sorted by gain formula (no lookup table)
+ *   2. Killer quiet moves
+ *   3. History-scored quiets  — sorted by history score
+ *   4. Remaining quiets
  *-----------------------------------------------------------*/
 namespace {
 
-using NaiveBoard = char[BOARD_H][BOARD_W];
+// Per-piece capture weights (replaces 7×7 MVV-LVA table).
+const int capt_val[7] = {0, 1, 5, 3, 3, 9, 100};
 
-bool gen_pawn_naive(
-    int i, int j, int owner,
-    const NaiveBoard& self_b, const NaiveBoard& oppn_b,
-    std::vector<Move>& out
-){
-    int dir = (owner == 0) ? -1 : 1;
-    int ahead = i + dir;
-    if(ahead < 0 || ahead >= BOARD_H) return false;
-
-    if(!oppn_b[ahead][j] && !self_b[ahead][j]){
-        out.push_back(Move(Point(i, j), Point(ahead, j)));
-    }
-    for(int dc : {1, -1}){
-        int jc = j + dc;
-        if(jc < 0 || jc >= BOARD_W) continue;
-        int victim = oppn_b[ahead][jc];
-        if(victim <= 0) continue;
-        out.push_back(Move(Point(i, j), Point(ahead, jc)));
-        if(victim == 6) return true;
-    }
-    return false;
+inline int capture_priority(int vic, int att) {
+    return capt_val[vic] * 16 - capt_val[att];
 }
 
-bool gen_slider_naive(
-    int i, int j, int piece,
-    const NaiveBoard& self_b, const NaiveBoard& oppn_b,
-    std::vector<Move>& out
-){
-    int d_start = (piece == 4) ? 4 : 0;          // bishop starts at diagonals
-    int d_end   = (piece == 2) ? 4 : 8;           // rook stops before diagonals
-    for(int part = d_start; part < d_end; part++){
-        auto& ray = move_table_rook_bishop[part];
-        for(int k = 0; k < std::max(BOARD_H, BOARD_W); k++){
-            int r = i + ray[k][0], c = j + ray[k][1];
-            if(r >= BOARD_H || r < 0 || c >= BOARD_W || c < 0) break;
-            if(self_b[r][c]) break; // own piece blocks the ray
+} // namespace
 
-            out.push_back(Move(Point(i, j), Point(r, c)));
+int State::move_score_fast(const Move& m, int okr, int okc) const {
+    int fr = m.first.first,  fc = m.first.second;
+    int tr = m.second.first, tc = m.second.second;
+    int att = this->board.board[this->player][fr][fc];
+    int vic = this->board.board[1 - this->player][tr][tc];
+    if (att <= 0) return 0;
 
-            int victim = oppn_b[r][c];
-            if(victim){
-                if(victim == 6) return true;
-                break; // captured a non-king piece, ray stops here
-            }
+    bool is_promo = (att == 1) && (tr == (this->player == 0 ? 0 : BOARD_H - 1));
+    if (is_promo && vic > 0) return 12000 + capture_priority(vic, att);
+    if (vic > 0)             return 8000  + capture_priority(vic, att);
+    if (is_promo)            return 9500;
+
+    if (att == 1) {
+        int adv = (this->player == 0) ? (BOARD_H - 1 - tr) : tr;
+        return adv * 12;
+    }
+    if (okr >= 0 && att != 6) {
+        int before = std::max(std::abs(fr - okr), std::abs(fc - okc));
+        int after  = std::max(std::abs(tr - okr), std::abs(tc - okc));
+        return std::max(0, (before - after) * 25);
+    }
+    return 0;
+}
+
+int State::move_score(const Move& m) const {
+    int ko = king_sq(this->board.board[1 - this->player]);
+    return move_score_fast(m, (ko >= 0) ? sq_r(ko) : -1,
+                              (ko >= 0) ? sq_c(ko) : -1);
+}
+
+void State::order_moves(int ply) {
+    Move tt_best({-1,-1},{-1,-1});
+    if (TTEntry* tte = tt_probe(this->hash())) tt_best = tte->best_move;
+
+    const int me = this->player, you = 1 - me;
+
+    // Five groups assembled in priority order.
+    std::vector<Move> g0, g2, g4;
+    std::vector<std::pair<int,Move>> g1, g3;
+
+    for (const Move& mv : legal_actions) {
+        if (mv == tt_best) { g0.push_back(mv); continue; }
+
+        int fr = mv.first.first,  fc = mv.first.second;
+        int tr = mv.second.first, tc = mv.second.second;
+        int att = this->board.board[me][fr][fc];
+        int vic = this->board.board[you][tr][tc];
+        bool promo = (att == 1) && (tr == (me == 0 ? 0 : BOARD_H - 1));
+
+        if (promo || vic > 0) {
+            int pri;
+            if (promo && vic > 0)
+                pri = 12000 + capture_priority(vic, att);  // promoting capture: highest
+            else if (vic > 0)
+                pri = 8000 + capture_priority(vic, att);   // regular capture
+            else
+                pri = 9500;                                 // plain promotion: above captures (minichess promotions = +800cp)
+            g1.emplace_back(pri, mv);
+        } else if (ply < MAX_PLY && killer_match(ply, mv)) {
+            g2.push_back(mv);
+        } else {
+            int h = g_history[me][fr * BOARD_W + fc][tr * BOARD_W + tc];
+            if (h > 0) g3.emplace_back(h, mv);
+            else       g4.push_back(mv);
+        }
+    }
+
+    std::sort(g1.begin(), g1.end(), [](const auto& a, const auto& b){ return a.first > b.first; });
+    std::sort(g3.begin(), g3.end(), [](const auto& a, const auto& b){ return a.first > b.first; });
+
+    legal_actions.clear();
+    for (auto& mv       : g0) legal_actions.push_back(mv);
+    for (auto& [p, mv]  : g1) legal_actions.push_back(mv);
+    for (auto& mv       : g2) legal_actions.push_back(mv);
+    for (auto& [h, mv]  : g3) legal_actions.push_back(mv);
+    for (auto& mv       : g4) legal_actions.push_back(mv);
+}
+
+
+/*------------------------------------------------------------
+ * Move generation — naive (array-based)
+ *
+ * A single expand_moves() handles all non-pawn piece types.
+ * slides=true  → ray (rook/bishop/queen)
+ * slides=false → single step (knight/king)
+ * Queen and king share DIR_ALL8; they differ only in slides.
+ *-----------------------------------------------------------*/
+namespace {
+
+using NB = char[BOARD_H][BOARD_W];
+
+const int DIR_ORTH[4][2] = {{0,1},{0,-1},{1,0},{-1,0}};
+const int DIR_DIAG[4][2] = {{1,1},{1,-1},{-1,1},{-1,-1}};
+const int DIR_KNGT[8][2] = {{2,1},{2,-1},{-2,1},{-2,-1},{1,2},{1,-2},{-1,2},{-1,-2}};
+const int DIR_ALL8[8][2] = {{1,0},{0,1},{-1,0},{0,-1},{1,1},{1,-1},{-1,1},{-1,-1}};
+
+bool expand_moves(int r, int c,
+                  const int dirs[][2], int n, bool slides,
+                  const NB& own, const NB& foe,
+                  std::vector<Move>& out) {
+    for (int d = 0; d < n; ++d) {
+        int cr = r + dirs[d][0], cc = c + dirs[d][1];
+        while (on_board(cr, cc)) {
+            if (own[cr][cc]) break;
+            out.emplace_back(Point(r,c), Point(cr,cc));
+            int v = foe[cr][cc];
+            if (v) { if (v == 6) return true; break; }
+            if (!slides) break;
+            cr += dirs[d][0]; cc += dirs[d][1];
         }
     }
     return false;
 }
 
-bool gen_leaper_naive(
-    int i, int j, const int (&table)[8][2],
-    const NaiveBoard& self_b, const NaiveBoard& oppn_b,
-    std::vector<Move>& out
-){
-    for(auto& step : table){
-        int r = i + step[0], c = j + step[1];
-        if(r >= BOARD_H || r < 0 || c >= BOARD_W || c < 0) continue;
-        if(self_b[r][c]) continue;
-
-        out.push_back(Move(Point(i, j), Point(r, c)));
-        if(oppn_b[r][c] == 6) return true;
+bool pawn_expand(int r, int c, int side, const NB& own, const NB& foe, std::vector<Move>& out) {
+    int nr = r + (side == 0 ? -1 : 1);
+    if ((unsigned)nr >= (unsigned)BOARD_H) return false;
+    if (!foe[nr][c] && !own[nr][c])
+        out.emplace_back(Point(r,c), Point(nr,c));
+    for (int dc : {1, -1}) {
+        int nc = c + dc;
+        if ((unsigned)nc >= (unsigned)BOARD_W) continue;
+        int v = foe[nr][nc];
+        if (v <= 0) continue;
+        out.emplace_back(Point(r,c), Point(nr,nc));
+        if (v == 6) return true;
     }
     return false;
 }
 
 } // namespace
 
-void State::get_legal_actions_naive(){
+void State::get_legal_actions_naive() {
     this->game_state = NONE;
-    std::vector<Move> all_actions;
-    all_actions.reserve(64);
-    auto& self_board = this->board.board[this->player];
-    auto& oppn_board = this->board.board[1 - this->player];
+    std::vector<Move> moves;
+    moves.reserve(64);
 
-    for(int i = 0; i < BOARD_H; i++){
-        for(int j = 0; j < BOARD_W; j++){
-            int piece = self_board[i][j];
-            if(!piece) continue;
+    const auto& sb = this->board.board[this->player];
+    const auto& ob = this->board.board[1 - this->player];
 
-            bool king_captured = false;
-            switch(piece){
-                case 1: king_captured = gen_pawn_naive(i, j, this->player, self_board, oppn_board, all_actions); break;
-                case 2: case 4: case 5:
-                        king_captured = gen_slider_naive(i, j, piece, self_board, oppn_board, all_actions); break;
-                case 3: king_captured = gen_leaper_naive(i, j, move_table_knight, self_board, oppn_board, all_actions); break;
-                case 6: king_captured = gen_leaper_naive(i, j, move_table_king, self_board, oppn_board, all_actions); break;
-            }
+    for (int sq = 0; sq < N_SQ; ++sq) {
+        int r = sq_r(sq), c = sq_c(sq);
+        int pt = sb[r][c];
+        if (!pt) continue;
 
-            if(king_captured){
-                this->game_state = WIN;
-                this->legal_actions = std::move(all_actions);
-                return;
-            }
+        bool hit = false;
+        switch (pt) {
+            case 1: hit = pawn_expand(r, c, this->player, sb, ob, moves); break;
+            case 2: hit = expand_moves(r, c, DIR_ORTH, 4, true,  sb, ob, moves); break;
+            case 4: hit = expand_moves(r, c, DIR_DIAG, 4, true,  sb, ob, moves); break;
+            case 5: hit = expand_moves(r, c, DIR_ALL8, 8, true,  sb, ob, moves); break;
+            case 3: hit = expand_moves(r, c, DIR_KNGT, 8, false, sb, ob, moves); break;
+            case 6: hit = expand_moves(r, c, DIR_ALL8, 8, false, sb, ob, moves); break;
+        }
+        if (hit) {
+            this->game_state = WIN;
+            this->legal_actions = std::move(moves);
+            return;
         }
     }
 
-    this->legal_actions = std::move(all_actions);
-    if(this->legal_actions.empty()){
-        this->game_state = DRAW;
-    }
+    this->legal_actions = std::move(moves);
+    if (this->legal_actions.empty()) this->game_state = DRAW;
 }
 
 
 /*------------------------------------------------------------
- * Bitboard move generation
- *
- * 6x5 = 30 squares fit in a uint32_t.
- * Square (r,c) -> bit index r*5+c.
- * Precomputed attack masks for leapers (knight, king, pawn).
- * Bit-scan loop (__builtin_ctz) replaces nested array iteration.
+ * Move generation — bitboard
  *-----------------------------------------------------------*/
 #define BB_SQ(r, c)  ((r) * BOARD_W + (c))
 #define BB_ROW(sq)   ((sq) / BOARD_W)
@@ -788,59 +597,43 @@ void State::get_legal_actions_naive(){
 
 namespace {
 
-uint32_t bb_knight[30];       // knight attack mask per square
-uint32_t bb_king[30];         // king attack mask per square
-uint32_t bb_pawn_push[2][30]; // pawn push target per player/square
-uint32_t bb_pawn_cap[2][30];  // pawn capture targets per player/square
-bool bb_ready = false;
+uint32_t bb_kn[30];
+uint32_t bb_ki[30];
+uint32_t bb_pp[2][30];
+uint32_t bb_pc[2][30];
+bool     bb_ready = false;
 
-// Sliding piece direction vectors (0-3: rook, 4-7: bishop, 0-7: queen)
-const int bb_dr[8] = {0, 0, 1, -1, 1, 1, -1, -1};
-const int bb_dc[8] = {1, -1, 0, 0, 1, -1, 1, -1};
+const int bb_sdr[8] = {0,  0,  1, -1,  1,  1, -1, -1};
+const int bb_sdc[8] = {1, -1,  0,  0,  1, -1,  1, -1};
 
-void bb_init(){
-    static const int kn_dr[8] = {1, 1, -1, -1, 2, 2, -2, -2};
-    static const int kn_dc[8] = {2, -2, 2, -2, 1, -1, 1, -1};
-    static const int ki_dr[8] = {1, 0, -1, 0, 1, 1, -1, -1};
-    static const int ki_dc[8] = {0, 1, 0, -1, 1, -1, 1, -1};
+void bb_init() {
+    static const int KN[8][2] = {{2,1},{2,-1},{-2,1},{-2,-1},{1,2},{1,-2},{-1,2},{-1,-2}};
+    static const int KI[8][2] = {{1,0},{0,1},{-1,0},{0,-1},{1,1},{1,-1},{-1,1},{-1,-1}};
 
-    for(int r = 0; r < BOARD_H; r++){
-        for(int c = 0; c < BOARD_W; c++){
-            int sq = BB_SQ(r, c);
+    for (int sq = 0; sq < 30; ++sq) {
+        int r = BB_ROW(sq), c = BB_COL(sq);
+        bb_kn[sq] = bb_ki[sq] = 0;
+        bb_pp[0][sq] = bb_pp[1][sq] = 0;
+        bb_pc[0][sq] = bb_pc[1][sq] = 0;
 
-            bb_knight[sq] = 0;
-            for(int d = 0; d < 8; d++){
-                int nr = r + kn_dr[d], nc = c + kn_dc[d];
-                if(nr >= 0 && nr < BOARD_H && nc >= 0 && nc < BOARD_W){
-                    bb_knight[sq] |= 1u << BB_SQ(nr, nc);
-                }
-            }
+        for (auto& d : KN) {
+            int nr = r+d[0], nc = c+d[1];
+            if (nr>=0&&nr<BOARD_H&&nc>=0&&nc<BOARD_W) bb_kn[sq] |= 1u<<BB_SQ(nr,nc);
+        }
+        for (auto& d : KI) {
+            int nr = r+d[0], nc = c+d[1];
+            if (nr>=0&&nr<BOARD_H&&nc>=0&&nc<BOARD_W) bb_ki[sq] |= 1u<<BB_SQ(nr,nc);
+        }
 
-            bb_king[sq] = 0;
-            for(int d = 0; d < 8; d++){
-                int nr = r + ki_dr[d], nc = c + ki_dc[d];
-                if(nr >= 0 && nr < BOARD_H && nc >= 0 && nc < BOARD_W){
-                    bb_king[sq] |= 1u << BB_SQ(nr, nc);
-                }
-            }
-
-            // Pawn (player 0 = white, advances up = row-1)
-            bb_pawn_push[0][sq] = 0;
-            bb_pawn_cap[0][sq] = 0;
-            if(r > 0){
-                bb_pawn_push[0][sq] = 1u << BB_SQ(r-1, c);
-                if(c > 0) bb_pawn_cap[0][sq] |= 1u << BB_SQ(r-1, c-1);
-                if(c < BOARD_W-1) bb_pawn_cap[0][sq] |= 1u << BB_SQ(r-1, c+1);
-            }
-
-            // Pawn (player 1 = black, advances down = row+1)
-            bb_pawn_push[1][sq] = 0;
-            bb_pawn_cap[1][sq] = 0;
-            if(r < BOARD_H-1){
-                bb_pawn_push[1][sq] = 1u << BB_SQ(r+1, c);
-                if(c > 0) bb_pawn_cap[1][sq] |= 1u << BB_SQ(r+1, c-1);
-                if(c < BOARD_W-1) bb_pawn_cap[1][sq] |= 1u << BB_SQ(r+1, c+1);
-            }
+        if (r > 0) {
+            bb_pp[0][sq] = 1u << BB_SQ(r-1,c);
+            if (c > 0)         bb_pc[0][sq] |= 1u << BB_SQ(r-1,c-1);
+            if (c < BOARD_W-1) bb_pc[0][sq] |= 1u << BB_SQ(r-1,c+1);
+        }
+        if (r < BOARD_H-1) {
+            bb_pp[1][sq] = 1u << BB_SQ(r+1,c);
+            if (c > 0)         bb_pc[1][sq] |= 1u << BB_SQ(r+1,c-1);
+            if (c < BOARD_W-1) bb_pc[1][sq] |= 1u << BB_SQ(r+1,c+1);
         }
     }
     bb_ready = true;
@@ -848,325 +641,224 @@ void bb_init(){
 
 } // namespace
 
-void State::get_legal_actions_bitboard(){
-    if(!bb_ready){
-        bb_init();
-    }
+void State::get_legal_actions_bitboard() {
+    if (!bb_ready) bb_init();
 
     this->game_state = NONE;
     this->legal_actions.clear();
     this->legal_actions.reserve(64);
 
-    int self = this->player;
-    int oppn = 1 - self;
+    int me = this->player, you = 1 - me;
 
-    // Build occupancy bitmasks and piece-type lookup.
-    uint32_t self_occ = 0, oppn_occ = 0;
-    int self_pt[30] = {};
-    int oppn_pt[30] = {};
+    uint32_t my_bb = 0, yo_bb = 0;
+    int my_pt[30] = {}, yo_pt[30] = {};
 
-    for(int r = 0; r < BOARD_H; r++){
-        for(int c = 0; c < BOARD_W; c++){
-            int sq = BB_SQ(r, c);
-            if(this->board.board[self][r][c]){
-                self_occ |= 1u << sq;
-                self_pt[sq] = this->board.board[self][r][c];
-            }
-            if(this->board.board[oppn][r][c]){
-                oppn_occ |= 1u << sq;
-                oppn_pt[sq] = this->board.board[oppn][r][c];
-            }
-        }
+    for (int sq = 0; sq < 30; ++sq) {
+        int r = BB_ROW(sq), c = BB_COL(sq);
+        if (int pt = this->board.board[me][r][c])  { my_bb |= 1u<<sq; my_pt[sq] = pt; }
+        if (int pt = this->board.board[you][r][c]) { yo_bb |= 1u<<sq; yo_pt[sq] = pt; }
     }
 
-    uint32_t all_occ = self_occ | oppn_occ;
+    uint32_t all = my_bb | yo_bb;
 
-    uint32_t pieces = self_occ;
-    while(pieces){
-        int sq = __builtin_ctz(pieces);
-        pieces &= pieces - 1;
+    for (uint32_t rem = my_bb; rem; ) {
+        int sq = __builtin_ctz(rem);
+        rem &= rem - 1;
         int r = BB_ROW(sq), c = BB_COL(sq);
-        int piece = self_pt[sq];
-        uint32_t targets = 0;
+        int pt = my_pt[sq];
+        uint32_t tgt = 0;
 
-        switch(piece){
-            case 1: { // Pawn
-                uint32_t push = bb_pawn_push[self][sq] & ~all_occ;
-                uint32_t cap = bb_pawn_cap[self][sq] & oppn_occ;
-
-                uint32_t cap_scan = cap;
-                while(cap_scan){
-                    int to = __builtin_ctz(cap_scan);
-                    cap_scan &= cap_scan - 1;
-                    if(oppn_pt[to] == 6){
+        switch (pt) {
+            case 1: {
+                uint32_t push = bb_pp[me][sq] & ~all;
+                uint32_t cap  = bb_pc[me][sq] & yo_bb;
+                for (uint32_t x = cap; x; ) {
+                    int to = __builtin_ctz(x); x &= x-1;
+                    if (yo_pt[to] == 6) {
                         this->game_state = WIN;
-                        this->legal_actions.push_back(
-                            Move(Point(r, c), Point(BB_ROW(to), BB_COL(to))));
+                        this->legal_actions.emplace_back(Point(r,c), Point(BB_ROW(to),BB_COL(to)));
                         return;
                     }
                 }
-                targets = push | cap;
+                tgt = push | cap;
                 break;
             }
-
-            case 3: { // Knight
-                targets = bb_knight[sq] & ~self_occ;
-                uint32_t opp_targets = targets & oppn_occ;
-                while(opp_targets){
-                    int to = __builtin_ctz(opp_targets);
-                    opp_targets &= opp_targets - 1;
-                    if(oppn_pt[to] == 6){
+            case 3: {
+                tgt = bb_kn[sq] & ~my_bb;
+                for (uint32_t x = tgt & yo_bb; x; ) {
+                    int to = __builtin_ctz(x); x &= x-1;
+                    if (yo_pt[to] == 6) {
                         this->game_state = WIN;
-                        this->legal_actions.push_back(
-                            Move(Point(r, c), Point(BB_ROW(to), BB_COL(to))));
+                        this->legal_actions.emplace_back(Point(r,c), Point(BB_ROW(to),BB_COL(to)));
                         return;
                     }
                 }
                 break;
             }
-
-            case 6: { // King
-                targets = bb_king[sq] & ~self_occ;
-                uint32_t opp_targets = targets & oppn_occ;
-                while(opp_targets){
-                    int to = __builtin_ctz(opp_targets);
-                    opp_targets &= opp_targets - 1;
-                    if(oppn_pt[to] == 6){
+            case 6: {
+                tgt = bb_ki[sq] & ~my_bb;
+                for (uint32_t x = tgt & yo_bb; x; ) {
+                    int to = __builtin_ctz(x); x &= x-1;
+                    if (yo_pt[to] == 6) {
                         this->game_state = WIN;
-                        this->legal_actions.push_back(
-                            Move(Point(r, c), Point(BB_ROW(to), BB_COL(to))));
+                        this->legal_actions.emplace_back(Point(r,c), Point(BB_ROW(to),BB_COL(to)));
                         return;
                     }
                 }
                 break;
             }
-
-            case 2: // Rook
-            case 4: // Bishop
-            case 5: { // Queen
-                int d_start = (piece == 4) ? 4 : 0;
-                int d_end   = (piece == 2) ? 4 : 8;
-                for(int d = d_start; d < d_end; d++){
-                    int cr = r + bb_dr[d], cc = c + bb_dc[d];
-                    while(cr >= 0 && cr < BOARD_H && cc >= 0 && cc < BOARD_W){
-                        int to = BB_SQ(cr, cc);
-                        uint32_t to_bit = 1u << to;
-                        if(self_occ & to_bit){
-                            break; // own piece blocks
-                        }
-
-                        if((oppn_occ & to_bit) && oppn_pt[to] == 6){
+            case 2: case 4: case 5: {
+                int d0 = (pt == 4) ? 4 : 0;
+                int d1 = (pt == 2) ? 4 : 8;
+                for (int d = d0; d < d1; ++d) {
+                    int cr = r + bb_sdr[d], cc = c + bb_sdc[d];
+                    while (cr>=0&&cr<BOARD_H&&cc>=0&&cc<BOARD_W) {
+                        int to = BB_SQ(cr,cc);
+                        uint32_t tb = 1u << to;
+                        if (my_bb & tb) break;
+                        if ((yo_bb & tb) && yo_pt[to] == 6) {
                             this->game_state = WIN;
-                            this->legal_actions.push_back(
-                                Move(Point(r, c), Point(cr, cc)));
+                            this->legal_actions.emplace_back(Point(r,c), Point(cr,cc));
                             return;
                         }
-
-                        targets |= to_bit;
-                        if(oppn_occ & to_bit){
-                            break; // captured, stop sliding
-                        }
-                        cr += bb_dr[d]; cc += bb_dc[d];
+                        tgt |= tb;
+                        if (yo_bb & tb) break;
+                        cr += bb_sdr[d]; cc += bb_sdc[d];
                     }
                 }
                 break;
             }
         }
 
-        // Convert target bitmask to Move objects.
-        while(targets){
-            int to = __builtin_ctz(targets);
-            targets &= targets - 1;
-            this->legal_actions.push_back(
-                Move(Point(r, c), Point(BB_ROW(to), BB_COL(to))));
+        for (uint32_t x = tgt; x; ) {
+            int to = __builtin_ctz(x); x &= x-1;
+            this->legal_actions.emplace_back(Point(r,c), Point(BB_ROW(to),BB_COL(to)));
         }
     }
 
-    if(this->legal_actions.empty()){
-        this->game_state = DRAW;
-    }
+    if (this->legal_actions.empty()) this->game_state = DRAW;
+}
+
+void State::get_legal_actions() {
+#ifdef USE_BITBOARD
+    get_legal_actions_bitboard();
+#else
+    get_legal_actions_naive();
+#endif
 }
 
 
 /*------------------------------------------------------------
- * Dispatcher: pick naive or bitboard generation at compile time
+ * Output / protocol encoding
  *-----------------------------------------------------------*/
-void State::get_legal_actions(){
-    #ifdef USE_BITBOARD
-    get_legal_actions_bitboard();
-    #else
-    get_legal_actions_naive();
-    #endif
-}
-
-
-/*============================================================
- * Section 10: Output / protocol encoding
- *============================================================*/
 namespace {
-const char piece_table[2][7][5] = {
-  {" ", "♙", "♖", "♘", "♗", "♕", "♔"},
-  {" ", "♟", "♜", "♞", "♝", "♛", "♚"}
+const char piece_unicode[2][7][5] = {
+    {" ", "♙", "♖", "♘", "♗", "♕", "♔"},
+    {" ", "♟", "♜", "♞", "♝", "♛", "♚"}
 };
 } // namespace
 
-/**
- * @brief encode the output for command line output
- * @return std::string
- */
-std::string State::encode_output() const{
-    std::stringstream ss;
-    int now_piece;
-    for(int i=0; i<BOARD_H; i+=1){
-        for(int j=0; j<BOARD_W; j+=1){
-            if((now_piece = this->board.board[0][i][j])){
-                ss << std::string(piece_table[0][now_piece]);
-            }else if((now_piece = this->board.board[1][i][j])){
-                ss << std::string(piece_table[1][now_piece]);
-            }else{
-                ss << " ";
-            }
-            ss << " ";
+std::string State::encode_output() const {
+    std::string out;
+    out.reserve(BOARD_H * (BOARD_W * 4 + 1));
+    for (int r = 0; r < BOARD_H; ++r) {
+        for (int c = 0; c < BOARD_W; ++c) {
+            int w = board.board[0][r][c], b = board.board[1][r][c];
+            out += w ? piece_unicode[0][w] : (b ? piece_unicode[1][b] : " ");
+            out += ' ';
         }
-        ss << "\n";
+        out += '\n';
     }
-    return ss.str();
+    return out;
 }
 
-/**
- * @brief encode the state to the format for player
- * @return std::string
- */
-std::string State::encode_state(){
-    std::stringstream ss;
-    ss << this->player;
-    ss << "\n";
-    for(int pl=0; pl<2; pl+=1){
-        for(int i=0; i<BOARD_H; i+=1){
-            for(int j=0; j<BOARD_W; j+=1){
-                ss << int(this->board.board[pl][i][j]);
-                ss << " ";
+std::string State::encode_state() {
+    std::string out;
+    out += std::to_string(this->player);
+    out += '\n';
+    for (int pl = 0; pl < 2; ++pl) {
+        for (int r = 0; r < BOARD_H; ++r) {
+            for (int c = 0; c < BOARD_W; ++c) {
+                out += std::to_string(int(this->board.board[pl][r][c]));
+                out += ' ';
             }
-            ss << "\n";
+            out += '\n';
         }
-        ss << "\n";
+        out += '\n';
     }
-    return ss.str();
+    return out;
 }
 
-BaseState* State::create_null_state() const{
+BaseState* State::create_null_state() const {
     State* s = new State(this->board, 1 - this->player);
     s->get_legal_actions();
     return s;
 }
 
 
-/*============================================================
- * Section 11: Board <-> FEN-like string serialization
- *============================================================*/
+/*------------------------------------------------------------
+ * Board FEN-like serialization
+ *-----------------------------------------------------------*/
 namespace {
-const char* piece_chars       = ".PRNBQK";
-const char* piece_chars_lower = ".prnbqk";
+const char pc_up[] = ".PRNBQK";
+const char pc_lo[] = ".prnbqk";
 } // namespace
 
-std::string State::encode_board() const{
-    std::string s;
-    for(int r = 0; r < BOARD_H; r++){
-        if(r > 0){
-            s += '/';
-        }
-        for(int c = 0; c < BOARD_W; c++){
-            int w = board.board[0][r][c];
-            int b = board.board[1][r][c];
-            if(w > 0 && w <= 6){
-                s += piece_chars[w];
-            }else if(b > 0 && b <= 6){
-                s += piece_chars_lower[b];
-            }else{
-                s += '.';
-            }
+std::string State::encode_board() const {
+    std::string out;
+    out.reserve(BOARD_H * (BOARD_W + 1));
+    for (int r = 0; r < BOARD_H; ++r) {
+        if (r) out += '/';
+        for (int c = 0; c < BOARD_W; ++c) {
+            int w = board.board[0][r][c], b = board.board[1][r][c];
+            if      (w > 0 && w <= 6) out += pc_up[w];
+            else if (b > 0 && b <= 6) out += pc_lo[b];
+            else                       out += '.';
         }
     }
-    return s;
+    return out;
 }
 
-void State::decode_board(const std::string& s, int side_to_move){
-    player = side_to_move;
-    game_state = UNKNOWN;
+void State::decode_board(const std::string& s, int side) {
+    player        = side;
+    game_state    = UNKNOWN;
     zobrist_valid = false;
-    board = Board{};
+    board         = Board{};
     int r = 0, c = 0;
-    for(char ch : s){
-        if(ch == '/'){
-            r++;
-            c = 0;
-            continue;
+    for (char ch : s) {
+        if (ch == '/') { ++r; c = 0; continue; }
+        if (r >= BOARD_H || c >= BOARD_W) break;
+        if (ch >= 'A' && ch <= 'Z') {
+            for (int p = 1; p <= 6; ++p)
+                if (pc_up[p] == ch) { board.board[0][r][c] = p; break; }
+        } else if (ch >= 'a' && ch <= 'z') {
+            for (int p = 1; p <= 6; ++p)
+                if (pc_lo[p] == ch) { board.board[1][r][c] = p; break; }
         }
-        if(r >= BOARD_H || c >= BOARD_W){
-            break;
-        }
-        if(ch >= 'A' && ch <= 'Z'){
-            for(int p = 1; p <= 6; p++){
-                if(piece_chars[p] == ch){
-                    board.board[0][r][c] = p;
-                    break;
-                }
-            }
-        }else if(ch >= 'a' && ch <= 'z'){
-            for(int p = 1; p <= 6; p++){
-                if(piece_chars_lower[p] == ch){
-                    board.board[1][r][c] = p;
-                    break;
-                }
-            }
-        }
-        c++;
+        ++c;
     }
     get_legal_actions();
 }
 
 
-/*============================================================
- * Section 12: Cell display for protocol (d command)
- *============================================================*/
-std::string State::cell_display(int row, int col) const{
-    int w = static_cast<int>(board.board[0][row][col]);
-    int b = static_cast<int>(board.board[1][row][col]);
-    if(w){
-        const char* names = ".PRNBQK";
-        return std::string(" ") + names[w] + " ";
-    }else if(b){
-        const char* names = ".prnbqk";
-        return std::string(" ") + names[b] + " ";
-    }else{
-        return " . ";
-    }
+/*------------------------------------------------------------
+ * Cell display
+ *-----------------------------------------------------------*/
+std::string State::cell_display(int row, int col) const {
+    int w = board.board[0][row][col], b = board.board[1][row][col];
+    if (w) return std::string(" ") + pc_up[w] + " ";
+    if (b) return std::string(" ") + pc_lo[b] + " ";
+    return " . ";
 }
 
 
-/*============================================================
- * Section 13: Repetition handling — hard draw only
- *
- * On the 3rd occurrence of a position, enforce a forced draw
- * (score 0). We deliberately do NOT penalize repetition while
- * ahead (see commented-out alternative below) — the current
- * policy treats every repetition reaching the 3-fold threshold
- * as a plain draw, win or lose.
- *============================================================*/
+/*------------------------------------------------------------
+ * Repetition detection
+ *-----------------------------------------------------------*/
 bool State::check_repetition(const GameHistory& history, int& out_score) const {
-    int cnt = history.count(hash());
-    if(cnt >= 2){
-        // 3-fold: forced draw
+    if (history.count(hash()) >= 2) {
         out_score = 0;
         return true;
     }
-
     return false;
-    /*
-        // Alternative policy (currently disabled): if materially
-        // ahead, treat repetition as a small penalty so the AI
-        // avoids shuffling pieces instead of pushing for the win.
-        out_score = -50;
-        return true;
-    */
 }
