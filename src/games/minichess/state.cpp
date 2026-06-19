@@ -232,6 +232,97 @@ int rook_on_seventh_bonus(const Board& board, int perspective_player){
     return bonus;
 }
 
+// Two bishops cover both diagonal colors — significant advantage.
+int bishop_pair_bonus(const Board& board, int perspective_player){
+    int bonus = 0;
+    for(int pl = 0; pl < 2; pl++){
+        auto& pb = board.board[pl];
+        int sign = (pl == perspective_player) ? 1 : -1;
+        int bishops = 0;
+        for(int r = 0; r < BOARD_H; r++)
+            for(int c = 0; c < BOARD_W; c++)
+                if(pb[r][c] == 4) bishops++;
+        if(bishops >= 2) bonus += sign * 30;
+    }
+    return bonus;
+}
+
+// Rook on open file (no pawns) gets +20; semi-open (no own pawn) gets +10.
+int rook_open_file_bonus(const Board& board, int perspective_player){
+    int bonus = 0;
+    for(int pl = 0; pl < 2; pl++){
+        auto& pb  = board.board[pl];
+        auto& ob  = board.board[1 - pl];
+        int sign  = (pl == perspective_player) ? 1 : -1;
+        for(int r = 0; r < BOARD_H; r++){
+            for(int c = 0; c < BOARD_W; c++){
+                if(pb[r][c] != 2) continue;
+                bool own_pawn = false, opp_pawn = false;
+                for(int rr = 0; rr < BOARD_H; rr++){
+                    if(pb[rr][c] == 1) own_pawn = true;
+                    if(ob[rr][c] == 1) opp_pawn = true;
+                }
+                if(!own_pawn && !opp_pawn) bonus += sign * 20;
+                else if(!own_pawn)          bonus += sign * 10;
+            }
+        }
+    }
+    return bonus;
+}
+
+// Knight outpost: knight in opponent's half with no enemy pawn able to
+// attack it. Worth +15; +25 if also defended by a friendly pawn.
+// Outpost knights are very stable and exert long-term pressure.
+int knight_outpost_bonus(const Board& board, int perspective_player){
+    int bonus = 0;
+    for(int pl = 0; pl < 2; pl++){
+        auto& pb   = board.board[pl];
+        auto& ob   = board.board[1 - pl];
+        int sign   = (pl == perspective_player) ? 1 : -1;
+        // Opponent pawn at (r + threat_dr, c±1) can push the knight away.
+        // Own pawn    at (r + defend_dr, c±1) defends the outpost square.
+        int threat_dr = (pl == 0) ? -1 : 1;   // row of threatening opp pawn relative to knight
+        int defend_dr = (pl == 0) ?  1 : -1;  // row of defending own pawn relative to knight
+
+        for(int r = 0; r < BOARD_H; r++){
+            for(int c = 0; c < BOARD_W; c++){
+                if(pb[r][c] != 3) continue;
+
+                // Must be in opponent's half of the board
+                bool in_opp_half = (pl == 0) ? (r < BOARD_H / 2) : (r >= BOARD_H / 2);
+                if(!in_opp_half) continue;
+
+                // No enemy pawn on adjacent file one row in threat direction
+                int tr = r + threat_dr;
+                bool safe = true;
+                if(tr >= 0 && tr < BOARD_H){
+                    for(int dc : {-1, 1}){
+                        int tc = c + dc;
+                        if(tc >= 0 && tc < BOARD_W && ob[tr][tc] == 1){
+                            safe = false; break;
+                        }
+                    }
+                }
+                if(!safe) continue;
+
+                // Base bonus; upgrade if defended by own pawn
+                int sq_bonus = 15;
+                int dr = r + defend_dr;
+                if(dr >= 0 && dr < BOARD_H){
+                    for(int dc : {-1, 1}){
+                        int dc2 = c + dc;
+                        if(dc2 >= 0 && dc2 < BOARD_W && pb[dr][dc2] == 1){
+                            sq_bonus = 25; break;
+                        }
+                    }
+                }
+                bonus += sign * sq_bonus;
+            }
+        }
+    }
+    return bonus;
+}
+
 // Doubled pawns (~20cp each beyond the first) and isolated pawns
 // (~15cp, no friendly pawn on an adjacent file) are penalized.
 int pawn_structure_bonus(const Board& board, int perspective_player){
@@ -307,6 +398,9 @@ int State::evaluate(
     if(use_kp_eval){
         bonus += rook_on_seventh_bonus(this->board, this->player);
         bonus += pawn_structure_bonus(this->board, this->player);
+        bonus += bishop_pair_bonus(this->board, this->player);
+        bonus += rook_open_file_bonus(this->board, this->player);
+        bonus += knight_outpost_bonus(this->board, this->player);
     }
 
     return self_score - oppn_score + bonus;

@@ -402,14 +402,6 @@ int PVS::eval_ctx(
     bool is_pv = (beta - alpha > 1);   // true when window is not null
     int original_alpha = alpha;
 
-    /* === TT probe === */
-    TTEntry* tte = tt_probe(state->hash());
-    if(tte && tte->depth >= depth && ply > 0){
-        if(tte->flag == TT_EXACT)                       return tte->score;
-        if(tte->flag == TT_LOWER && tte->score >= beta) return tte->score;
-        if(tte->flag == TT_UPPER && tte->score <= alpha) return tte->score;
-    }
-
     /* === Move generation === */
     if(state->legal_actions.empty() && state->game_state == UNKNOWN)
         state->get_legal_actions();
@@ -418,8 +410,21 @@ int PVS::eval_ctx(
     if(state->game_state == WIN)  return P_MAX - ply;
     if(state->game_state == DRAW) return 0;
 
+    /* === Repetition check BEFORE TT probe ===
+     * Must come before TT: the TT score was stored under a different
+     * history context and does not account for the current repetition
+     * count.  Returning a stale TT score here would cause the engine
+     * to treat a forced-draw position as winning (or vice versa).    */
     int rep_score;
     if(state->check_repetition(history, rep_score)) return rep_score;
+
+    /* === TT probe === */
+    TTEntry* tte = tt_probe(state->hash());
+    if(tte && tte->depth >= depth && ply > 0){
+        if(tte->flag == TT_EXACT)                        return tte->score;
+        if(tte->flag == TT_LOWER && tte->score >= beta)  return tte->score;
+        if(tte->flag == TT_UPPER && tte->score <= alpha) return tte->score;
+    }
 
     /* === Leaf: quiescence search === */
     if(depth <= 0){
@@ -434,15 +439,37 @@ int PVS::eval_ctx(
      *   - beta side / Reverse Futility / Static Null Move Pruning
      *     (depth<=6): if the static eval already clears beta by more
      *     than a pawn's worth of margin per remaining ply, this node
-     *     will almost certainly fail high — trust the eval and cut.    */
+     *     will almost certainly fail high — trust the eval and cut.
+     *
+     * Endgame caveat: with few pieces left, static eval is less
+     * reliable (king activity, zugzwang-like stand-offs, and
+     * promotion races aren't fully captured by material+PST).
+     * Rather than disabling these prunes outright (which would cost
+     * real speed exactly when deeper endgame search matters most),
+     * widen the safety margin so we only cut when the eval is
+     * confidently outside the window.                                */
     if(!is_pv && depth <= 6){
         int feval = state->evaluate(p.use_kp_eval, false, &history);
+        bool endgame = state->is_endgame();
 
-        if(depth == 1 && feval + 300 <= alpha){
+        int alpha_margin = endgame ? 450 : 300;
+        if(depth == 1 && feval + alpha_margin <= alpha){
             return quiesce(state, alpha, beta, p.quiescence_depth, history, ply, ctx, p);
         }
 
-        int rfp_margin = depth * 100;  // ~1 pawn (100cp) per remaining ply
+        // Razoring (depth == 2): if eval is very far below alpha, verify
+        // with quiescence before committing to a full search.
+        if(depth == 2){
+            int razor_margin = endgame ? 650 : 500;
+            if(feval + razor_margin <= alpha){
+                int qscore = quiesce(state, alpha, beta, p.quiescence_depth,
+                                     history, ply, ctx, p);
+                if(qscore <= alpha) return qscore;
+            }
+        }
+
+        int rfp_per_ply = endgame ? 175 : 100;  // wider margin late game
+        int rfp_margin = depth * rfp_per_ply;
         if(feval - rfp_margin >= beta){
             return feval;
         }
@@ -457,22 +484,34 @@ int PVS::eval_ctx(
      * If we skip our turn (null move) and still fail to improve alpha,
      * the position is so bad we can safely prune without searching moves.
      * Only try in non-PV nodes at decent depth.
+     *
+     * Disabled in the endgame: with few pieces on a 5x6 board, the
+     * "skip a turn and you're still fine" assumption breaks down in
+     * zugzwang-like stand-offs, where doing nothing would in fact be
+     * the worst option. Unlike RFP above, there's no safe "widen the
+     * margin" fix here — the underlying assumption itself doesn't
+     * hold, so we just skip the prune entirely once heavy material
+     * (rooks/queens) drops to one piece or fewer.
      */
-    if(!is_pv && depth >= 3 && !state->legal_actions.empty()){
+    if(!is_pv && depth >= 3 && !state->legal_actions.empty() && !state->is_endgame()){
         State* null_move = new State(state->board, 1 - state->player);
-        history.push(null_move->hash());
-        
+        /* Do NOT push null_move->hash() into history: the null-move state
+         * is a synthetic position (same board, side flipped) whose hash can
+         * collide with a real position and trigger a false repetition draw
+         * deep in the subtree.  The repetition rule applies to legal game
+         * positions only; a null move is neither.                          */
+
         int raw_null = eval_ctx(null_move, depth - 3, -beta, -beta + 1, history, ply + 1, ctx, p);
         int null_score = -raw_null;
-        
-        history.pop(null_move->hash());
+
         delete null_move;
-        
+
         if(null_score >= beta){
             history.pop(state->hash());
             return beta;  /* Prune: position is already too good */
         }
     }
+
 
     int  best_score = M_MAX - 10;
     Move best_move  = state->legal_actions[0];
@@ -545,7 +584,10 @@ int PVS::eval_ctx(
                 if(ply < MAX_PLY) killer_store(ply, action);
                 int fsq = (int)action.first.first  * BOARD_W + (int)action.first.second;
                 int tsq = (int)action.second.first * BOARD_W + (int)action.second.second;
-                g_history[state->player][fsq][tsq] += depth * depth;
+                // History gravity: soft-cap to ~512 so old entries don't dominate
+                int& h = g_history[state->player][fsq][tsq];
+                int  bonus = depth * depth;
+                h += bonus - h * bonus / 512;
             }
             tt_store(state->hash(), alpha, depth, TT_LOWER, action);
             history.pop(state->hash());
