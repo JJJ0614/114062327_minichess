@@ -4,7 +4,7 @@
 #include <algorithm>
 #include <numeric>
 
-#include "./state.hpp"
+#include "./114062327_state.hpp"
 #include "config.hpp"
 #include "../../policy/game_history.hpp"
 

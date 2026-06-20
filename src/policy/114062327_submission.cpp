@@ -2,8 +2,8 @@
 #include <chrono>
 #include <cmath>
 #include <algorithm>
-#include "state.hpp"
-#include "minimax.hpp"
+#include "114062327_state.hpp"
+#include "114062327_submission.hpp"
 
 static inline int repetition_adjusted_score(
     int score,
@@ -199,7 +199,7 @@ std::vector<ParamDef> MiniMax::param_defs(){
  *   P_MAX, M_MAX                             — score constants
  * ============================================================ */
 
-#include "minimax.hpp"   // already included above, but safe to repeat
+#include "114062327_submission.hpp"   // already included above, but safe to repeat
 
 /* ----------------------------------------------------------
  * Helper: is a move a capture on this state?

@@ -4,7 +4,7 @@
 #include <chrono>
 #include <cstdlib>
 
-#include "../src/games/minichess/state.hpp"
+#include "../src/games/minichess/114062327_state.hpp"
 #include "../src/games/minichess/config.hpp"
 
 
